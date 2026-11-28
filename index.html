@@ -501,8 +501,24 @@ function oddsBoard(rolls){
   const winRate=safeDiv(wins.length,n);
   const clean= isFinite(minWin) && isFinite(maxLoss) && maxLoss<minWin;
   const theoP= clean? (101-minWin)/100 : null;
-  return {n, wins:wins.length, losses:losses.length, winRate, minWin:isFinite(minWin)?minWin:null, maxLoss:isFinite(maxLoss)?maxLoss:null, clean, theoP, cells,
-    avgMult, multN:known.length, multGroups, ev: n? winRate*avgMult-1 : null, theoEv: theoP!=null? theoP*avgMult-1 : null, rolled:withRoll.length};
+  // Payout per roll, learned from wins where the wager is known (command paired with reply).
+  const byRoll={}; wins.filter(x=>x.wager>0&&x.roll!=null).forEach(x=>{ const m=Math.round(x.amount/x.wager*2)/2; (byRoll[x.roll]=byRoll[x.roll]||{})[m]=((byRoll[x.roll]||{})[m]||0)+1; });
+  const modeMult=Object.entries(multGroups).sort((a,b)=>b[1]-a[1])[0]; const baseMult=modeMult? Math.round(+modeMult[0]*2)/2 : 2;
+  const rollMult=r=>{ const c=byRoll[r]; if(!c) return null; return +Object.entries(c).sort((a,b)=>b[1]-a[1])[0][0]; };
+  let payTable=null, exactEv=null, kellyF=null;
+  if(clean){
+    const m=[]; for(let r=minWin;r<=100;r++) m.push(rollMult(r)??null);
+    // fill unknown rolls from the nearest known neighbour above or below, else the common payout
+    for(let i=0;i<m.length;i++) if(m[i]==null){ let up=null,dn=null; for(let j=i+1;j<m.length;j++) if(m[j]!=null&&byRoll[minWin+j]){ up=m[j]; break; } for(let j=i-1;j>=0;j--) if(m[j]!=null){ dn=m[j]; break; } m[i]= dn!=null&&up!=null&&dn===up? dn : (dn??up??baseMult); }
+    payTable=[]; m.forEach((v,i)=>{ const r=minWin+i, t=payTable[payTable.length-1]; if(t&&t.mult===v) t.to=r; else payTable.push({from:r,to:r,mult:v}); });
+    exactEv= m.reduce((a,v)=>a+v,0)/100 - 1;
+    // Kelly fraction for this payout table: maximise the average log growth.
+    const outs=[...Array(minWin-1).fill(0),...m]; let best=0,bestG=0;
+    for(let f=0.0005;f<0.5;f+=0.0005){ let g=0; for(const v of outs) g+=Math.log(1+f*(v-1)); g/=outs.length; if(g>bestG){ bestG=g; best=f; } }
+    kellyF=best;
+  }
+  return {payTable, kellyF, n, wins:wins.length, losses:losses.length, winRate, minWin:isFinite(minWin)?minWin:null, maxLoss:isFinite(maxLoss)?maxLoss:null, clean, theoP, cells,
+    avgMult, multN:known.length, multGroups, ev: n? winRate*avgMult-1 : null, theoEv: exactEv!=null? exactEv : (theoP!=null? theoP*avgMult-1 : null), rolled:withRoll.length};
 }
 /** Latest known balance per chatter (from "now has N"), plus each chatter's net since a timestamp. */
 function chatBoard(rolls,me,sinceIso,avgMult,balances=[]){
@@ -644,7 +660,7 @@ function planIngest(events,ctx){
     seen.add(key); out.keys.push(key);
     const pd= pending[u] && ev.ts-pending[u].ts<=120000 && ev.ts>=pending[u].ts ? pending[u] : null; if(pd) delete pending[u];
     const game= pd? cmdGame[pd.cmd] : (p.game||cfg.defaultGame||'Gamble');
-    const mult=(ctx.presets?.[game]?.mult)||2, payoutMode=cfg.winAmount!=='profit';
+    const mult=(game==='Gamble' && p.roll!=null && p.roll>=(+cfg.jackpotFrom||101))? (+cfg.jackpotMult||3) : ((ctx.presets?.[game]?.mult)||2), payoutMode=cfg.winAmount!=='profit';
     const allIn= !!pd && /^all$/i.test(pd.arg);
     let known=null; if(pd && !allIn){ if(/%$/.test(pd.arg)){ if(u===me) known=Math.round(bal*parseFloat(pd.arg)/100); } else { const a=parseAmount(pd.arg); if(a>0) known=a; } }
     const won=p.kind==='won'; let wager, net;
@@ -669,7 +685,10 @@ function recommendations(agg,data,ctx={}){
   const S=agg.settings, T=agg.T, cur=S.currencyName||'points', out=[];
   const add=(sev,title,d,action,pri=0)=>out.push({sev,title,data:d,action,pri});
   const od=ctx.odds;
-  if(od && od.n>=50 && od.ev!=null) add(od.ev<0?'info':'positive','The house edge',`Chat's ${fmt(od.n)} rolls: ${pct(od.winRate)} win at ×${od.avgMult.toFixed(2)} → ${pctS(od.ev)} per bet`,od.ev<0?`Every bet loses ${Math.abs(od.ev*100).toFixed(1)}% on average. Smaller bets just lose slower.`:'Chat is running hot so far. That is likely variance, not an edge.',0);
+  if(od && od.n>=50 && od.theoEv!=null && od.payTable){ const pt=od.payTable.map(t=>`${t.from}–${t.to} ×${t.mult}`).join(', ');
+    add(od.theoEv<0?'info':'positive', od.theoEv<0?'The house edge':'A small edge for players', `Pays ${pt}; 1–${od.minWin-1} lose → ${pctS(od.theoEv)} per bet (${fmt(od.n)} chat rolls)`,
+      od.theoEv<0? `Every bet loses ${Math.abs(od.theoEv*100).toFixed(1)}% on average. Smaller bets just lose slower.` : `Each bet is worth about ${pctS(od.theoEv)} on average, but one bet swings ±100%. Bet small enough to survive losing streaks: full Kelly is ${pct(od.kellyF,1)} of balance, half-Kelly ${pct(od.kellyF/2,1)}.`,0); }
+  else if(od && od.n>=50 && od.ev!=null) add(od.ev<0?'info':'positive','The house edge',`Chat's ${fmt(od.n)} rolls: ${pct(od.winRate)} win at ×${od.avgMult.toFixed(2)} → ${pctS(od.ev)} per bet`,od.ev<0?`Every bet loses ${Math.abs(od.ev*100).toFixed(1)}% on average. Smaller bets just lose slower.`:'Chat is running hot so far. That is likely variance, not an edge.',0);
   if(!agg.totalBets){ add('info','No bets logged yet',`0 bets · balance ${fmt(agg.balance)}`,'Bets show up here by themselves after this name gambles in Batgasm\'s chat.'); return out.sort((a,b)=>SEV[a.sev]-SEV[b.sev]||b.pri-a.pri); }
   const last=agg.real[agg.real.length-1], lf=agg.flags[last.id]||{};
   const cs=agg.currentSession;
@@ -727,8 +746,8 @@ const LS_KEY='batgasm-tracker-v2';
 const uid=()=> (window.crypto&&crypto.randomUUID)? crypto.randomUUID() : Date.now().toString(36)+Math.random().toString(36).slice(2,10);
 function defaultSettings(){ return {startingBalance:0,currencyName:'Bat-Coins',stopLossPct:20,takeProfitPct:30,maxBetPctOfBankroll:5,
   games:[...DEFAULT_GAMES], gamePresets:JSON.parse(JSON.stringify(DEFAULT_PRESETS)),
-  chatParser:{enabled:true,username:'',bots:'Streamlabs, StreamElements, Nightbot',defaultGame:'Gamble',winAmount:'payout',resultRegex:DEF_RESULT,commandGames:DEF_CMDMAP},
-  thresholds:{...DEFAULT_THRESH}, passivePerHour:0, betsPerHour:40, gambleCooldownMin:10, suggestedBetPct:5, theme:'dark'}; }
+  chatParser:{enabled:true,username:'',bots:'Streamlabs, StreamElements, Nightbot',defaultGame:'Gamble',winAmount:'payout',resultRegex:DEF_RESULT,commandGames:DEF_CMDMAP,jackpotFrom:99,jackpotMult:3},
+  thresholds:{...DEFAULT_THRESH}, passivePerHour:0, betsPerHour:40, gambleCooldownMin:10, suggestedBetPct:5, activeStrategy:'flat', theme:'dark'}; }
 function emptyData(){ return {settings:defaultSettings(),sessions:[],bets:[],goals:[],chat:{rolls:[],balances:[]},meta:{initialized:true,seenKeys:[],evIds:[],pending:{}}}; }
 function migrate(d){
   const base=emptyData(); if(!d||typeof d!=='object') return base;
@@ -1107,16 +1126,60 @@ function capBlock(){
   const c=captureState();
   return `<span class="pill ${c.cls}"><span class="dot"></span>${esc(c.text)}</span> <span class="small muted">${esc(c.tip)}</span>`;
 }
-/** Suggested flat bet: a share of the current balance, rounded down to 3 significant digits. */
-function suggestedBet(agg){
-  const S=DATA.settings, p=+S.suggestedBetPct||5, bal=agg.balance;
-  if(!(bal>0)) return {amount:0,p,note:'no balance yet'};
-  const raw=bal*p/100, mag=10**Math.max(0,Math.floor(Math.log10(Math.max(1,raw)))-2), amount=Math.max(1,Math.floor(raw/mag)*mag);
-  const cs=agg.currentSession; let warn='';
-  if(cs && cs.startBalance>0 && cs.net/cs.startBalance<=-S.stopLossPct/100) warn='Stop-loss hit this stream. Consider stopping.';
-  else if(cs && cs.startBalance>0 && cs.net/cs.startBalance>=S.takeProfitPct/100) warn='Take-profit reached. Consider banking it.';
-  return {amount,p,warn};
+const roundBet=x=>{ if(!(x>0)) return 0; const mag=10**Math.max(0,Math.floor(Math.log10(Math.max(1,x)))-2); return Math.max(1,Math.floor(x/mag)*mag); };
+/**
+ * Next bet for the chosen strategy, worked out from the viewed person's ACTUAL results:
+ * their bets this stream (or their last few bets if no stream is open).
+ * Returns {amount, note, stop?, warn?}. amount 0 means "don't bet".
+ */
+function nextBetFor(agg,key){
+  const S=DATA.settings, pc=+S.suggestedBetPct||5, p=pc/100, bal=agg.balance;
+  if(!(bal>0)) return {amount:0,note:'no balance yet'};
+  const cs=agg.currentSession;
+  const hist=(cs? agg.real.filter(b=>b.sessionId===cs.id) : agg.real.slice(-10)).filter(b=>b.game==='Gamble');
+  const last=hist[hist.length-1];
+  let ws=0; for(let i=hist.length-1;i>=0&&hist[i].net>0;i--) ws++;
+  let ls=0; for(let i=hist.length-1;i>=0&&hist[i].net<0;i--) ls++;
+  const startBal= cs&&cs.startBalance>0? cs.startBalance : bal;
+  const base=roundBet(startBal*p), flat={amount:roundBet(bal*p),note:`${pc}% of balance`};
+  const sessPct= cs&&cs.startBalance>0? cs.net/cs.startBalance : 0;
+  let r;
+  switch(key){
+    case 'martingale':
+      r= last&&last.net<0 ? {amount:roundBet(last.wager*2),note:`Lost ${money(last.wager)}, so double it · ${ls} loss${ls>1?'es':''} in a row`}
+                          : {amount:base,note:`Base bet: ${pc}% of ${cs?'stream start':'balance'}${last?' · last bet won':''}`}; break;
+    case 'paroli':
+      r= last&&last.net>0&&ws<3 ? {amount:roundBet(last.wager*2),note:`Won ${money(last.wager)}, so press it · step ${ws+1} of 3`}
+                                : {amount:base,note: ws>=3?'3 wins pressed, back to base':`Base bet: ${pc}% of ${cs?'stream start':'balance'}`}; break;
+    case 'p1326': { const seq=[1,3,2,6], k=ws%4; r={amount:roundBet(base*seq[k]),note:`1-3-2-6 step ${k+1}: ${seq[k]} unit${seq[k]>1?'s':''} of ${money(base)}${k===0&&ws>=4?' · cycle done, reset':''}`}; break; }
+    case 'ladder':
+      if(sessPct<=-S.stopLossPct/100) return {amount:0,stop:`Stop-loss hit (${pctS(sessPct)} this stream). Done for today.`};
+      if(sessPct>=S.takeProfitPct/100) return {amount:0,stop:`Take-profit hit (${pctS(sessPct)} this stream). Bank it.`};
+      r={...flat,note:`${pc}% of balance · stops at −${S.stopLossPct}% / +${S.takeProfitPct}% (now ${pctS(sessPct)})`}; break;
+    case 'tiers': { const play=startBal*.3, floor=startBal-play, bet=roundBet(play*.05);
+      if(bal-bet<floor) return {amount:0,stop:`Play pot is used up. The other ${money(floor)} is your vault.`};
+      r={amount:bet,note:`5% of the ${money(play)} play pot · vault ${money(floor)} stays untouched`}; break; }
+    case 'goal': { const g=DATA.goals.filter(x=>x.target>bal).sort((a,b)=>a.target-b.target)[0];
+      if(!g) { r={...flat,note:`No goal above your balance. Add one on Stats. Using ${pc}% for now`}; break; }
+      const m=Math.max(1.01,getOdds().avgMult||2), need=Math.ceil((g.target-bal)/(m-1));
+      r={amount:Math.min(need,bal),note:`One win reaches "${g.name}" (${money(g.target)})`}; break; }
+    case 'kelly': { const od=getOdds(); const edge= od.theoEv!=null? od.theoEv : (od.n>=500? od.ev : null);
+      if(edge>0 && od.kellyF){ const f=od.kellyF/2; r={amount:roundBet(bal*f),note:`Half-Kelly: ${pct(f,2)} of balance (true edge ${pctS(edge)})`}; break; }
+      if(edge==null||edge<=0) return {amount:0,stop:`No edge: ${od.theoP!=null?`wins come up ${pct(od.theoP,0)} at ×${od.avgMult.toFixed(0)}, a fair coin flip`:'not enough rolls to find one'}. Kelly says don't bet.`};
+      const q=od.theoP??od.winRate, b=od.avgMult-1, f=Math.max(0,(q*b-(1-q))/b)/2;
+      r={amount:roundBet(bal*f),note:`Half-Kelly: ${pct(f,2)} of balance`}; break; }
+    case 'passive': return {amount:0,stop:'Sitting out. Watch the stream and collect passive coins.'};
+    case 'best': r={...flat,note:`${pc}% of balance · Gamble is the only game in the data`}; break;
+    default: r=flat;
+  }
+  if(r.amount>bal) r.amount=bal;
+  if(r.amount>=bal*.99) r.warn='That is all-in.';
+  else if(r.amount>bal*S.maxBetPctOfBankroll/100*2) r.warn=`That is ${pct(r.amount/bal,0)} of balance, well over your ${S.maxBetPctOfBankroll}% limit.`;
+  if(!r.warn && sessPct<=-S.stopLossPct/100) r.warn='Stop-loss hit this stream. Consider stopping.';
+  return r;
 }
+function activeStrat(){ const k=DATA.settings.activeStrategy||'flat'; return STRATS.find(s=>s.key===k)||STRATS[0]; }
+function stratLabel(st){ return st.key==='flat'? `Flat ${+DATA.settings.suggestedBetPct||5}%` : st.name; }
 function onboardBlock(){
   const cur=DATA.settings.chatParser.username;
   return `<section class="onboard s12" aria-labelledby="h-who"><h2 id="h-who">Whose stats do you want to see?</h2>
@@ -1137,7 +1200,7 @@ function viewLive(agg){
   <div class="s12" id="live-cap" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${capBlock()}</div>
   <div class="s12 heroes">
   <div class="hero"><span class="k">Next !gamble</span><span class="v cd ready" data-cd>Ready</span><span class="d" data-cd-note>${cdNote()}</span></div>
-  ${(()=>{ const sb=suggestedBet(agg); return `<div class="hero"><span class="k">Suggested bet</span><span class="sb-row"><span class="v" title="${fmt(sb.amount)}">${sb.amount?money(sb.amount):'—'}</span>${sb.amount?`<button type="button" class="btn sm primary" data-act="copy-bet" data-v="${sb.amount}" title="Copies !gamble ${sb.amount} so you can paste it into chat yourself">Copy</button>`:''}</span><span class="d">${sb.p}% of balance${sb.amount?` · <span class="mono">!gamble ${sb.amount}</span>`:''}</span>${sb.warn?`<span class="d warnc">${esc(sb.warn)}</span>`:''}</div>`; })()}
+  ${(()=>{ const st=activeStrat(), nb=nextBetFor(agg,st.key); return `<div class="hero"><span class="k">Next bet · <a href="#strategies" title="Change strategy">${esc(stratLabel(st))}</a></span>${nb.stop?`<span class="v warnc">Sit out</span><span class="d">${esc(nb.stop)}</span>`:`<span class="sb-row"><span class="v" title="${fmt(nb.amount)}">${nb.amount?money(nb.amount):'—'}</span>${nb.amount?`<button type="button" class="btn sm primary" data-act="copy-bet" data-v="${nb.amount}" title="Copies !gamble ${nb.amount} so you can paste it into chat yourself">Copy</button>`:''}</span><span class="d">${esc(nb.note||'')}${nb.amount?` · <span class="mono">!gamble ${nb.amount}</span>`:''}</span>`}${nb.warn?`<span class="d warnc">${esc(nb.warn)}</span>`:''}</div>`; })()}
   <div class="hero accent"><span class="k">Balance</span><span class="v" title="${fmt(agg.balance)}">${money(agg.balance)}</span><span class="d">${esc(S.currencyName)} · peak ${money(agg.peak)}</span></div>
   <div class="hero"><span class="k">${cs?'This session':'Last session'}</span><span class="v ${cls(sref?.net)}">${sref?money(sref.net,true):'—'}</span><span class="d">${sref?`${pctS(sessPct)} · ${sref.n} bets · ${dur(sref.durH)}`:'starts with your next !gamble'}</span></div>
   <div class="hero"><span class="k">Win rate ${cs?'this session':sref?'last session':''}</span><span class="v">${sref&&sref.n?pct(sref.winRate,0):'—'}</span><span class="d">all time ${pct(agg.winRate,1)} over ${fmt(agg.totalBets)} bets</span></div>
@@ -1155,9 +1218,9 @@ function viewLive(agg){
   <section class="panel s4"><div class="panel-h"><h2>Gamble odds</h2><span class="badge ${sampleBadge(od.n).cls}">${fmt(od.n)} chat rolls</span></div>
     ${od.n?`<dl class="kv"><dt>Chat win rate</dt><dd>${pct(od.winRate)}</dd>
       <dt>Wins start at</dt><dd>${od.clean?`roll ${od.minWin}+`:od.minWin!=null?`unclear (win ${od.minWin}, loss ${od.maxLoss})`:'—'}</dd>
-      <dt>Win pays</dt><dd>×${od.avgMult.toFixed(2)} ${od.multN?`(${od.multN} paired)`:'(assumed)'}</dd>
+      <dt>Pays</dt><dd>${od.payTable? od.payTable.map(t=>`${t.from}–${t.to} ×${t.mult}`).join(' · ') : `×${od.avgMult.toFixed(2)} ${od.multN?`(${od.multN} paired)`:'(assumed)'}`}</dd>
       <dt data-tip="Average return of a bet: win rate × payout − 1. Negative means you lose that share of every bet over time.">Edge per bet ⓘ</dt><dd class="${cls(od.ev)}">${pctS(od.ev)}</dd>
-      ${od.theoEv!=null?`<dt data-tip="If rolls are 1–100 and wins start at ${od.minWin}, the true win chance is ${pct(od.theoP,0)}.">If rolls are fair ⓘ</dt><dd class="${cls(od.theoEv)}">${pct(od.theoP,0)} win · ${pctS(od.theoEv)}</dd>`:''}</dl>
+      ${od.theoEv!=null?`<dt data-tip="If rolls are a fair 1–100 with this pay table, the true win chance is ${pct(od.theoP,0)} and each bet is worth this much on average.">True edge ⓘ</dt><dd class="${cls(od.theoEv)}">${pct(od.theoP,0)} win · ${pctS(od.theoEv)}</dd>`:''}</dl>
       <div class="strip" aria-label="Rolls 1 to 100 seen in chat, green win, red loss">${cells}</div><div class="small muted">Rolls 1–100 seen in chat: green won, red lost.</div>`:'<div class="empty">Every !gamble result in chat feeds this, not just yours.</div>'}
   </section>
   <section class="panel s4"><div class="panel-h"><h2>Top 10 · !top</h2><span class="muted small">${board.myRank?`${esc(S.chatParser.username)} is #${board.myRank}${board.myRank>10?' (est.)':''}`:`${board.players} seen`}</span></div>
@@ -1388,10 +1451,11 @@ function viewStrategies(agg){
     passive:`<p class="small" style="margin:0">Gambling: <b class="num ${cls(evHr)}">${money(evHr,true)}</b>/hr so far (${money(evBet,true)} per bet × ${c.bph.toFixed(0)} bets/hr${realS.length?' from your sessions':''}). Passive: <b class="num pos">${money(c.pph,true)}</b>/hr ${agg.passivePerHour!=null?'(measured from chat)':'(set in Settings)'}. ${chatEdge!=null?`Long run, gambling is worth ${pctS(chatEdge)} of whatever you bet.`:''}</p>`,
     goal:`<p class="small muted" style="margin:0">Goal used: ${money(c.goal)} ${esc(S.currencyName)}${DATA.goals.find(g=>g.target>c.start)?' (your next goal)':' (start × 1.5, add a goal to change it)'}.</p>`
   };
-  const strCard=s=>{ const r=simResults[s.key]; return `<article class="strat"><h3>${esc(s.name)}</h3><dl><div><dt>How it works</dt><dd>${esc(s.how)}</dd></div><div><dt>Best for</dt><dd>${esc(s.best)}</dd></div><div><dt>Risks</dt><dd>${esc(s.risks)}</dd></div></dl>${extra[s.key]||''}
-    <div><button class="btn sm primary" type="button" data-act="sim" data-k="${s.key}">Simulate it</button></div>${r?`<div class="simres">${statRow(r)}<div class="chart" data-hist="${s.key}" style="min-height:0"></div></div>`:''}</article>`; };
+  const strCard=s=>{ const r=simResults[s.key]; return `<article class="strat"${(DATA.settings.activeStrategy||'flat')===s.key?' style="border-color:var(--accent)"':''}><h3>${esc(s.name)}</h3><dl><div><dt>How it works</dt><dd>${esc(s.how)}</dd></div><div><dt>Best for</dt><dd>${esc(s.best)}</dd></div><div><dt>Risks</dt><dd>${esc(s.risks)}</dd></div></dl>${extra[s.key]||''}
+    <div class="row">${(DATA.settings.activeStrategy||'flat')===s.key?`<span class="pill ok"><span class="dot"></span>Used for your bets</span>`:`<button class="btn sm primary" type="button" data-act="use-strat" data-k="${s.key}">Use for my bets</button>`}<button class="btn sm" type="button" data-act="sim" data-k="${s.key}">Simulate it</button></div>${r?`<div class="simres">${statRow(r)}<div class="chart" data-hist="${s.key}" style="min-height:0"></div></div>`:''}</article>`; };
   return `<div style="display:flex;flex-direction:column;gap:14px">
-    <div class="callout"><b>The honest part:</b> !gamble pays a fixed multiple on a fixed roll range, so no betting system changes your expected value. Systems only reshape the swings: how often you win a little, how often you lose a lot, and how likely you are to hit a goal before going broke. The sims sample real results: everyone's rolls in chat when there are 50+, otherwise your own bets.</div>
+    ${(()=>{ const st=activeStrat(), nb=nextBetFor(agg,st.key); return `<section class="panel" style="border-color:var(--accent)"><div class="panel-h"><h2>Your bet suggestions follow: ${esc(stratLabel(st))}</h2><a class="small" href="#live">Back to Live</a></div><div>${nb.stop?`<b class="warnc">Sit out</b> · ${esc(nb.stop)}`:`Next bet for ${esc(DATA.settings.chatParser.username||'you')}: <b class="num">${money(nb.amount)}</b> · ${esc(nb.note||'')}`}</div><div class="small muted">Worked out from this stream's actual results. Base size is ${+DATA.settings.suggestedBetPct||5}% (Settings → Suggested bet %). Pick a card below to switch.</div></section>`; })()}
+    <div class="callout"><b>The honest part:</b> !gamble pays fixed multiples on fixed roll ranges, so no betting system changes what each coin you bet is worth on average${(o=>o.theoEv!=null?` (${pctS(o.theoEv)} here${o.payTable&&o.payTable.length>1?`, because ${o.payTable[o.payTable.length-1].from}–100 pays ×${o.payTable[o.payTable.length-1].mult}`:''})`:'')(getOdds())}. Systems only reshape the swings: how often you win a little, how often you lose a lot, and how likely you are to hit a goal before going broke. The sims sample real results: everyone's rolls in chat when there are 50+, otherwise your own bets.</div>
     <section class="panel"><div class="panel-h"><h2>Simulation inputs</h2><span class="muted small">${c.out.source==='chat'?`${fmt(c.out.n)} chat rolls`:c.out.source==='data'?`${fmt(c.out.n)} of your results`:`preset odds: ×${c.out.preset.mult} at ${pct(c.out.preset.p,0)} (${c.out.n} logged, need 10)`}</span></div>
       <div class="row">
         <label class="f grow">Outcomes from<select id="sim-game">${gameOpts.map(([v,l])=>`<option value="${esc(v)}" ${v===simGame?'selected':''}>${esc(l)}</option>`).join('')}</select></label>
@@ -1505,6 +1569,7 @@ document.addEventListener('click',e=>{
     case 'qa-custom-log': logCustom(); break;
     case 'qa-custom-close': closeCustom(); break;
     case 'undo': undo(); break;
+    case 'use-strat': DATA.settings.activeStrategy=b.dataset.k; commit(); toast(`Front page now suggests bets using ${stratLabel(activeStrat())}`); break;
     case 'copy-bet': { const txt='!gamble '+b.dataset.v; const ok=()=>toast(`Copied "${txt}". Paste it in chat yourself.`); const fail=()=>toast(`Copy didn't work. Type: ${txt}`); try{ navigator.clipboard.writeText(txt).then(ok,fail); }catch(err){ fail(); } break; }
     case 'change-user': switchRequested=true; if(route()!=='live') location.hash='#live'; else render(); setTimeout(()=>{ const i=$('#who-name'); if(i){ i.focus(); i.select(); } },60); break;
     case 'cancel-user': switchRequested=false; render(); break;
@@ -1613,6 +1678,7 @@ setInterval(tickCooldown,1000);
 setInterval(()=>{ const s=openSession(); if(s){ const before=!!openSession(); activeSession(Date.now()); if(before && !openSession()){ commit(); return; } } renderSessionPill(getAgg()); renderCapture(); },15000);
 if(openSession()){ activeSession(Date.now()); DATA.bets=normalizeBets(DATA.bets,DATA.settings.startingBalance); VER++; }
 render();
+if((DATA.meta.rev||0)<2){ DATA.meta.rev=2; if(DATA.settings.chatParser.username){ DATA.meta.feedSince=0; } saveData(); }
 if(DATA.settings.chatParser.username) pollFeed();
 </script>
 </body>
