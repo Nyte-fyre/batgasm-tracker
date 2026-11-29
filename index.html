@@ -747,7 +747,7 @@ const uid=()=> (window.crypto&&crypto.randomUUID)? crypto.randomUUID() : Date.no
 function defaultSettings(){ return {startingBalance:0,currencyName:'Bat-Coins',stopLossPct:20,takeProfitPct:30,maxBetPctOfBankroll:5,
   games:[...DEFAULT_GAMES], gamePresets:JSON.parse(JSON.stringify(DEFAULT_PRESETS)),
   chatParser:{enabled:true,username:'',bots:'Streamlabs, StreamElements, Nightbot',defaultGame:'Gamble',winAmount:'payout',resultRegex:DEF_RESULT,commandGames:DEF_CMDMAP,jackpotFrom:99,jackpotMult:3},
-  thresholds:{...DEFAULT_THRESH}, passivePerHour:0, betsPerHour:40, gambleCooldownMin:10, suggestedBetPct:5, activeStrategy:'flat', theme:'dark'}; }
+  thresholds:{...DEFAULT_THRESH}, passivePerHour:0, betsPerHour:40, gambleCooldownMin:5, suggestedBetPct:5, activeStrategy:'flat', theme:'dark'}; }
 function emptyData(){ return {settings:defaultSettings(),sessions:[],bets:[],goals:[],chat:{rolls:[],balances:[]},meta:{initialized:true,seenKeys:[],evIds:[],pending:{}}}; }
 function migrate(d){
   const base=emptyData(); if(!d||typeof d!=='object') return base;
@@ -1518,7 +1518,7 @@ function viewSettings(agg){
       ${num('t-lowBankrollMult','Low bankroll: < N× avg bet',T.lowBankrollMult)}
       ${num('t-allInPct','All-in warning at % of balance',T.allInPct)}
       ${num('t-sessionGapHours','New session after idle hours',T.sessionGapHours)}
-      ${num('s-cd','!gamble cooldown (minutes)',S.gambleCooldownMin??10)}
+      ${num('s-cd','!gamble cooldown (minutes)',S.gambleCooldownMin??5)}
     </div></section>
   <section class="panel s6"><div class="panel-h"><h2>Chat reading</h2></div>
     <div class="set-grid">
@@ -1666,19 +1666,22 @@ window.addEventListener('storage',e=>{ if(e.key===LS_KEY && e.newValue){ try{ DA
 /* ---------- !gamble cooldown ---------- */
 function lastGambleTs(){ for(let i=DATA.bets.length-1;i>=0;i--){ const b=DATA.bets[i]; if(b.game==='Gamble' && b.wager>0) return +new Date(b.ts); } return null; }
 function cooldownState(nowMs=Date.now()){
-  const last=lastGambleTs(), cd=(+DATA.settings.gambleCooldownMin||10)*60000;
+  const last=lastGambleTs(), cd=(+DATA.settings.gambleCooldownMin||5)*60000;
   const left= last==null? 0 : last+cd-nowMs;
   if(left<=0) return {text:'Ready',cls:'ready',left:0,last};
   const m=Math.floor(left/60000), sec=Math.floor(left%60000/1000);
   return {text:`${m}:${String(sec).padStart(2,'0')}`,cls:left<=60000?'soon':'wait',left,last};
 }
-function cdNote(){ const st=cooldownState(); const name=DATA.settings.chatParser.username||'this name'; if(st.last==null) return `no !gamble from ${esc(name)} yet`; return `last !gamble ${when(new Date(st.last).toISOString())} · ${+DATA.settings.gambleCooldownMin||10}-min cooldown`; }
+function cdNote(){ const st=cooldownState(); const name=DATA.settings.chatParser.username||'this name'; if(st.last==null) return `no !gamble from ${esc(name)} yet`; return `last !gamble ${when(new Date(st.last).toISOString())} · ${+DATA.settings.gambleCooldownMin||5}-min cooldown`; }
 function tickCooldown(){ const st=cooldownState(); document.querySelectorAll('[data-cd]').forEach(el=>{ if(el.textContent!==st.text) el.textContent=st.text; const c='cd '+st.cls; if(!el.className.endsWith(c)) el.className=el.className.replace(/\bcd\b.*$/,'')+c; }); }
 setInterval(tickCooldown,1000);
 setInterval(()=>{ const s=openSession(); if(s){ const before=!!openSession(); activeSession(Date.now()); if(before && !openSession()){ commit(); return; } } renderSessionPill(getAgg()); renderCapture(); },15000);
 if(openSession()){ activeSession(Date.now()); DATA.bets=normalizeBets(DATA.bets,DATA.settings.startingBalance); VER++; }
 render();
-if((DATA.meta.rev||0)<2){ DATA.meta.rev=2; if(DATA.settings.chatParser.username){ DATA.meta.feedSince=0; } saveData(); }
+// one-time data upgrades
+if((DATA.meta.rev||0)<2){ if(DATA.settings.chatParser.username) DATA.meta.feedSince=0; }   // rebuild: 99-100 pay x3
+if((DATA.meta.rev||0)<3){ if(+DATA.settings.gambleCooldownMin===10) DATA.settings.gambleCooldownMin=5; }   // cooldown is 5 min
+if((DATA.meta.rev||0)<3){ DATA.meta.rev=3; saveData(); }
 if(DATA.settings.chatParser.username) pollFeed();
 </script>
 </body>
